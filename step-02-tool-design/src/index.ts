@@ -1,93 +1,213 @@
+import { env } from "cloudflare:workers";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 
-function isValidTimeZone(timeZone: string): boolean {
-	try {
-		new Intl.DateTimeFormat("en-US", { timeZone });
-		return true;
-	} catch {
-		return false;
-	}
+// Notes live in the NOTES KV binding, never in this module's memory: Cloudflare
+// runs many copies of the Worker, a copy's memory is invisible to the others,
+// and memory is wiped on every restart or deploy. Every copy reads the same
+// KV namespace instead.
+const NOTE_PREFIX = "note:";
+const EXCERPT_LENGTH = 80;
+const MAX_NOTE_LENGTH = 2000;
+
+interface Note {
+	id: string;
+	text: string;
+	createdAt: string;
+}
+
+function noteKey(id: string): string {
+	return `${NOTE_PREFIX}${id}`;
+}
+
+async function readNote(id: string): Promise<Note | null> {
+	const raw = await env.NOTES.get(noteKey(id));
+	if (raw === null) return null;
+	return JSON.parse(raw) as Note;
 }
 
 function createServer(): McpServer {
 	const server = new McpServer({ name: "learn-mcp-step-02", version: "0.1.0" });
 
 	server.registerTool(
-		"greet",
+		"list_notes",
 		{
-			title: "Greet",
+			title: "List notes",
 			description:
-				"Return a friendly greeting for a person or company by name. Use for hellos, introductions and welcome messages; for date or time questions, use get_time instead.",
+				"List saved notes as short summaries (id, first characters, creation time), newest first by default. Use when the user asks what notes exist or needs a note's id; to read one note in full, use get_note.",
 			inputSchema: z.object({
-				name: z
-					.string()
+				sort: z.enum(["newest", "oldest"]).default("newest").describe("Order by creation time."),
+				limit: z
+					.number()
+					.int()
 					.min(1)
-					.max(100)
-					.describe("Who to greet, for example 'Amir' or 'Stockroom'."),
+					.max(50)
+					.default(20)
+					.describe("Maximum notes to return, 1 to 50."),
 			}),
 			outputSchema: z.object({
-				greeting: z.string().describe("The greeting to show the user."),
+				notes: z.array(
+					z.object({
+						id: z.string(),
+						excerpt: z.string(),
+						createdAt: z.string(),
+					}),
+				),
+				count: z.number(),
 			}),
-			annotations: { readOnlyHint: true },
+			annotations: { readOnlyHint: true, destructiveHint: false },
 		},
-		async ({ name }) => {
-			const greeting = `Hello, ${name}!`;
+		async ({ sort, limit }) => {
+			// One page of keys, then their values: notes scale is small enough
+			// to read every value so the list can sort by creation time.
+			const listed = await env.NOTES.list({ prefix: NOTE_PREFIX });
+			const notes = (
+				await Promise.all(
+					listed.keys.map(async (key) => {
+						const raw = await env.NOTES.get(key.name);
+						return raw === null ? null : (JSON.parse(raw) as Note);
+					}),
+				)
+			).filter((note): note is Note => note !== null);
+
+			notes.sort((a, b) =>
+				sort === "newest"
+					? b.createdAt.localeCompare(a.createdAt)
+					: a.createdAt.localeCompare(b.createdAt),
+			);
+			const page = notes.slice(0, limit).map((note) => ({
+				id: note.id,
+				excerpt:
+					note.text.slice(0, EXCERPT_LENGTH) + (note.text.length > EXCERPT_LENGTH ? "…" : ""),
+				createdAt: note.createdAt,
+			}));
+
 			return {
-				content: [{ type: "text", text: greeting }],
-				structuredContent: { greeting },
+				content: [
+					{
+						type: "text",
+						text: page.length
+							? `${page.length} note${page.length === 1 ? "" : "s"}:\n${page
+									.map((note) => `- ${note.id}: ${note.excerpt}`)
+									.join("\n")}`
+							: "No notes yet.",
+					},
+				],
+				structuredContent: { notes: page, count: page.length },
 			};
 		},
 	);
 
 	server.registerTool(
-		"get_time",
+		"get_note",
 		{
-			title: "Get time",
+			title: "Get note",
 			description:
-				"Return the current date and time in an IANA time zone, for example 'Asia/Karachi'. Use for 'what time is it', today's date and deadline questions; for greetings, use greet instead.",
+				"Return one note's full text and creation time by id. Use list_notes first when you do not know the id.",
 			inputSchema: z.object({
-				timezone: z
+				id: z
 					.string()
-					.optional()
-					.describe(
-						"IANA time zone name such as 'Asia/Karachi' or 'America/New_York'. Defaults to 'UTC'.",
-					),
+					.min(1)
+					.max(100)
+					.describe("The note's id, as returned by list_notes or create_note."),
 			}),
 			outputSchema: z.object({
-				iso: z.string().describe("Current time as an ISO 8601 string in UTC."),
-				timezone: z.string().describe("The time zone the time was requested in."),
-				formatted: z.string().describe("Human-readable date and time in that time zone."),
+				id: z.string(),
+				text: z.string(),
+				createdAt: z.string(),
 			}),
-			annotations: { readOnlyHint: true },
+			annotations: { readOnlyHint: true, destructiveHint: false },
 		},
-		async ({ timezone }) => {
-			const timeZone = timezone ?? "UTC";
-			if (!isValidTimeZone(timeZone)) {
+		async ({ id }) => {
+			const note = await readNote(id);
+			if (note === null) {
 				return {
 					isError: true,
 					content: [
 						{
 							type: "text",
-							text: `Unknown IANA time zone "${timeZone}". Use a name like "Asia/Karachi" or "America/New_York", or omit timezone for UTC.`,
+							text: `No note with id "${id}". Call list_notes to see the ids that exist.`,
 						},
 					],
 				};
 			}
-			const now = new Date();
-			const formatted = new Intl.DateTimeFormat("en-GB", {
-				timeZone,
-				dateStyle: "full",
-				timeStyle: "long",
-			}).format(now);
 			return {
-				content: [{ type: "text", text: formatted }],
+				content: [{ type: "text", text: note.text }],
 				structuredContent: {
-					iso: now.toISOString(),
-					timezone: timeZone,
-					formatted,
+					id: note.id,
+					text: note.text,
+					createdAt: note.createdAt,
 				},
+			};
+		},
+	);
+
+	server.registerTool(
+		"create_note",
+		{
+			title: "Create note",
+			description:
+				"Save a new note and return its id and creation time. Use when the user wants to record or keep something; find it later with list_notes or get_note.",
+			inputSchema: z.object({
+				text: z
+					.string()
+					.min(1)
+					.max(MAX_NOTE_LENGTH)
+					.describe("The note's full text, 1 to 2000 characters."),
+			}),
+			outputSchema: z.object({
+				id: z.string(),
+				createdAt: z.string(),
+			}),
+			annotations: { readOnlyHint: false, destructiveHint: false },
+		},
+		async ({ text }) => {
+			const note: Note = {
+				id: crypto.randomUUID(),
+				text,
+				createdAt: new Date().toISOString(),
+			};
+			await env.NOTES.put(noteKey(note.id), JSON.stringify(note));
+			return {
+				content: [{ type: "text", text: `Created note ${note.id}.` }],
+				structuredContent: { id: note.id, createdAt: note.createdAt },
+			};
+		},
+	);
+
+	server.registerTool(
+		"delete_note",
+		{
+			title: "Delete note",
+			description:
+				"Permanently delete one note by id and confirm it is gone; it cannot be undone. Use when the user asks to remove or discard a note. Use list_notes first when you do not know the id.",
+			inputSchema: z.object({
+				id: z.string().min(1).max(100).describe("The note's id, as returned by list_notes."),
+			}),
+			outputSchema: z.object({
+				deleted: z.boolean(),
+				id: z.string(),
+			}),
+			annotations: { readOnlyHint: false, destructiveHint: true },
+		},
+		async ({ id }) => {
+			const note = await readNote(id);
+			if (note === null) {
+				return {
+					isError: true,
+					content: [
+						{
+							type: "text",
+							text: `No note with id "${id}". Call list_notes to see the ids that exist.`,
+						},
+					],
+				};
+			}
+			await env.NOTES.delete(noteKey(id));
+			return {
+				content: [{ type: "text", text: `Deleted note ${id}.` }],
+				structuredContent: { deleted: true, id },
 			};
 		},
 	);
